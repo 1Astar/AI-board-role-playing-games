@@ -1,0 +1,13 @@
+{
+  "name": "c-minigames",
+  "private": true,
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "dev": "npm run dev -w @star/phone-games-demo",
+    "test": "npm run test -w @star/phone-games",
+    "build": "npm run build -w @star/phone-games && npm run build -w @star/phone-games-demo"
+  }
+}
