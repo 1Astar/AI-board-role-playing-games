@@ -1,9 +1,11 @@
 import { useState, type CSSProperties } from 'react'
+import type { AiActionRequest } from '../ai/coach'
 import type { UnoSession } from '../session/uno-session'
 import { playUnoHuman, viewUno } from '../session/uno-session'
-import type { UnoCard, UnoColor } from '../engine/uno'
+import type { UnoAction, UnoCard, UnoColor } from '../engine/uno'
 import { theme } from './theme'
 import { OpponentHandBacks } from './OpponentHandBacks'
+import { PlayLogStrip } from './PlayLogStrip'
 
 const COLOR_HEX: Record<UnoColor, string> = {
   red: '#e53935',
@@ -16,24 +18,32 @@ export function UnoTable(props: {
   session: UnoSession
   onChange: (next: UnoSession) => void
   onExit?: () => void
+  onChooseAiAction?: AiActionRequest<UnoAction>['onChooseAiAction']
 }) {
-  const { session, onChange, onExit } = props
+  const { session, onChange, onExit, onChooseAiAction } = props
   const view = viewUno(session)
   const [error, setError] = useState<string | null>(null)
+  const [acting, setActing] = useState(false)
   const human = session.seats.find((s) => s.id === session.humanSeatId)!
   const isMyTurn =
     session.game.status === 'playing' &&
     session.seats[session.game.currentSeatIndex]?.id === session.humanSeatId
   const hand = view.seats.find((s) => s.id === session.humanSeatId)?.hand ?? []
 
-  function act(action: Parameters<typeof playUnoHuman>[1]) {
-    const result = playUnoHuman(session, action)
-    if (result.error) {
-      setError(result.error)
-      return
+  async function act(action: Parameters<typeof playUnoHuman>[1]) {
+    if (acting) return
+    setActing(true)
+    try {
+      const result = await playUnoHuman(session, action, { onChooseAiAction })
+      if (result.error) {
+        setError(result.error)
+        return
+      }
+      setError(null)
+      onChange(result.session)
+    } finally {
+      setActing(false)
     }
-    setError(null)
-    onChange(result.session)
   }
 
   return (
@@ -149,6 +159,7 @@ export function UnoTable(props: {
               key={c}
               type="button"
               style={{ ...colorBtn, background: COLOR_HEX[c] }}
+              disabled={acting}
               onClick={() => act({ type: 'chooseColor', color: c })}
             />
           ))}
@@ -163,7 +174,7 @@ export function UnoTable(props: {
               key={c.id}
               card={c}
               onClick={() => {
-                if (!isMyTurn || view.awaitingColorChoice) return
+                if (!isMyTurn || view.awaitingColorChoice || acting) return
                 act({ type: 'play', cardId: c.id })
               }}
             />
@@ -173,7 +184,7 @@ export function UnoTable(props: {
           <button
             type="button"
             style={btn}
-            disabled={!isMyTurn || view.awaitingColorChoice}
+            disabled={!isMyTurn || view.awaitingColorChoice || acting}
             onClick={() => act({ type: 'draw' })}
           >
             {view.pendingDraw > 0 ? `摸 ${view.pendingDraw} 张` : '摸一张'}
@@ -181,6 +192,8 @@ export function UnoTable(props: {
         </div>
         {error && <div style={{ color: theme.tile.red, fontSize: 12, marginTop: 8 }}>{error}</div>}
       </section>
+
+      <PlayLogStrip entries={session.playLog ?? []} limit={8} maxHeight={88} />
 
       <section style={{ maxHeight: 64, overflow: 'auto', fontSize: 12, color: 'rgba(244,239,230,0.85)' }}>
         {session.banter.slice(-5).map((b, i) => (

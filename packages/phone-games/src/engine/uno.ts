@@ -32,11 +32,11 @@ export type UnoAction =
   | { type: 'chooseColor'; color: UnoColor }
 
 export type UnoEvent =
-  | { type: 'played'; seatId: string; cardId: string }
+  | { type: 'played'; seatId: string; cardId: string; card: UnoCard }
   | { type: 'drew'; seatId: string; count: number }
   | { type: 'skipped'; seatId: string }
   | { type: 'reversed' }
-  | { type: 'colorChosen'; color: UnoColor }
+  | { type: 'colorChosen'; seatId: string; color: UnoColor }
   | { type: 'won'; seatId: string }
   | { type: 'turnEnded'; seatId: string }
 
@@ -243,7 +243,7 @@ export function applyUnoAction(game: UnoGame, seatId: string, action: UnoAction)
     }
     next.currentColor = action.color
     next.awaitingColorChoice = false
-    events.push({ type: 'colorChosen', color: action.color })
+    events.push({ type: 'colorChosen', seatId, color: action.color })
     advanceAfterPlay(next, seat, events, null)
     return { ok: true, game: next, events }
   }
@@ -271,13 +271,13 @@ export function applyUnoAction(game: UnoGame, seatId: string, action: UnoAction)
     }
     seat.hand.splice(idx, 1)
     next.discard.push(card)
-    events.push({ type: 'played', seatId, cardId: card.id })
+    events.push({ type: 'played', seatId, cardId: card.id, card: { ...card } })
 
     if (card.kind === 'wild') {
       if (card.value === 'wild4') next.pendingDraw += 4
       if (action.chosenColor) {
         next.currentColor = action.chosenColor
-        events.push({ type: 'colorChosen', color: action.chosenColor })
+        events.push({ type: 'colorChosen', seatId, color: action.chosenColor })
         advanceAfterPlay(next, seat, events, card)
       } else {
         next.awaitingColorChoice = true

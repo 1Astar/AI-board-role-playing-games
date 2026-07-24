@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "phone-board-games": {
+      "command": "npx",
+      "args": [
+        "tsx",
+        "/absolute/path/to/AI-board-role-playing-games/packages/phone-games/mcp/server.ts"
+      ],
+      "cwd": "/absolute/path/to/AI-board-role-playing-games/packages/phone-games",
+      "env": {
+        "PHONE_GAMES_MCP_DIR": "/absolute/path/to/.phone-games-mcp"
+      }
+    }
+  }
+}

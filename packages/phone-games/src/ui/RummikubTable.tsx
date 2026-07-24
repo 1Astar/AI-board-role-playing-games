@@ -1,4 +1,6 @@
 import { useMemo, useState, type CSSProperties } from 'react'
+import type { AiActionRequest } from '../ai/coach'
+import type { Action } from '../engine/rummikub'
 import type { TableSession } from '../session/table-session'
 import { playHuman, resolvePendingBanter, viewForHuman } from '../session/table-session'
 import { isValidGroup, type Tile } from '../engine/rummikub'
@@ -8,6 +10,7 @@ import { coachHighlight, getCoachTarget, TableCoach } from './TableCoach'
 import { theme } from './theme'
 import { markTutorialDone } from './TutorialWizard'
 import { OpponentHandBacks } from './OpponentHandBacks'
+import { PlayLogStrip } from './PlayLogStrip'
 
 export function RummikubTable(props: {
   session: TableSession
@@ -17,6 +20,7 @@ export function RummikubTable(props: {
   /** Guided teaching on the live table */
   tutorial?: boolean
   onTutorialFinished?: () => void
+  onChooseAiAction?: AiActionRequest<Action>['onChooseAiAction']
 }) {
   const {
     session,
@@ -25,10 +29,12 @@ export function RummikubTable(props: {
     showBanterPicker = true,
     tutorial = false,
     onTutorialFinished,
+    onChooseAiAction,
   } = props
   const view = viewForHuman(session)
   const [selected, setSelected] = useState<string[]>([])
   const [error, setError] = useState<string | null>(null)
+  const [acting, setActing] = useState(false)
   const [coachStep, setCoachStep] = useState(0)
   const human = session.seats.find((s) => s.id === session.humanSeatId)!
   const choosing = !!session.pendingBanter
@@ -51,19 +57,24 @@ export function RummikubTable(props: {
     setSelected((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]))
   }
 
-  function act(action: Parameters<typeof playHuman>[1]) {
-    if (locked) {
-      setError('先看完牌桌教学再动手哦')
+  async function act(action: Parameters<typeof playHuman>[1]) {
+    if (locked || acting) {
+      if (locked) setError('先看完牌桌教学再动手哦')
       return
     }
-    const result = playHuman(session, action)
-    if (result.error) {
-      setError(result.error)
-      return
+    setActing(true)
+    try {
+      const result = await playHuman(session, action, { onChooseAiAction })
+      if (result.error) {
+        setError(result.error)
+        return
+      }
+      setError(null)
+      setSelected([])
+      onChange(result.session)
+    } finally {
+      setActing(false)
     }
-    setError(null)
-    setSelected([])
-    onChange(result.session)
   }
 
   return (
@@ -91,7 +102,9 @@ export function RummikubTable(props: {
       {showBanterPicker && session.pendingBanter && !tutorial && (
         <BanterChoicePanel
           pending={session.pendingBanter}
-          onPick={(text) => onChange(resolvePendingBanter(session, text))}
+          onPick={(text) => {
+            void resolvePendingBanter(session, text, { onChooseAiAction }).then(onChange)
+          }}
         />
       )}
 
@@ -263,7 +276,7 @@ export function RummikubTable(props: {
         >
           <button
             type="button"
-            style={actionBtn(!isMyTurn || selected.length < 3 || !isValidGroup(selectedTiles))}
+            style={actionBtn(!isMyTurn || acting || selected.length < 3 || !isValidGroup(selectedTiles))}
             disabled={!isMyTurn || selected.length < 3 || !isValidGroup(selectedTiles)}
             onClick={() => act({ type: 'meld', groups: [selected] })}
           >
@@ -271,7 +284,7 @@ export function RummikubTable(props: {
           </button>
           <button
             type="button"
-            style={actionBtn(!isMyTurn || view.turnHadMeld)}
+            style={actionBtn(!isMyTurn || acting || view.turnHadMeld)}
             disabled={!isMyTurn || view.turnHadMeld}
             onClick={() => act({ type: 'draw' })}
           >
@@ -279,7 +292,7 @@ export function RummikubTable(props: {
           </button>
           <button
             type="button"
-            style={actionBtn(!isMyTurn || !view.turnHadMeld)}
+            style={actionBtn(!isMyTurn || acting || !view.turnHadMeld)}
             disabled={!isMyTurn || !view.turnHadMeld}
             onClick={() => act({ type: 'endTurn' })}
           >
@@ -297,13 +310,16 @@ export function RummikubTable(props: {
       </section>
 
       {!tutorial && (
-        <section style={{ maxHeight: 72, overflow: 'auto', fontSize: 12, color: 'rgba(244,239,230,0.85)' }}>
-          {session.banter.slice(-6).map((b, i) => (
-            <div key={`${b.at}-${i}`}>
-              <strong>{b.name}</strong>：{b.text}
-            </div>
-          ))}
-        </section>
+        <>
+          <PlayLogStrip entries={session.playLog ?? []} limit={8} maxHeight={88} />
+          <section style={{ maxHeight: 72, overflow: 'auto', fontSize: 12, color: 'rgba(244,239,230,0.85)' }}>
+            {session.banter.slice(-6).map((b, i) => (
+              <div key={`${b.at}-${i}`}>
+                <strong>{b.name}</strong>：{b.text}
+              </div>
+            ))}
+          </section>
+        </>
       )}
       </div>
 

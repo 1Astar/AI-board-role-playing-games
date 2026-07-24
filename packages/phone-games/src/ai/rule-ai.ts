@@ -5,9 +5,12 @@ import {
   isValidGroup,
   tilePoints,
 } from '../engine/rummikub'
+import { styleConfidence, type StyleProfile } from './coach/style'
 
 /** Combinatorial search for melds; MVP prefers largest point initial sets/runs. */
-export function chooseAiAction(game: GameState, seatId: string): Action {
+export function chooseAiAction(game: GameState, seatId: string, style?: StyleProfile): Action {
+  const conf = style ? styleConfidence(style.gamesPlayed) : 1
+  const greed = style?.signals.handGreed ?? 0.5
   const seat = game.seats.find((s) => s.id === seatId)
   if (!seat) return { type: 'draw' }
   if (game.turnHadMeld) return { type: 'endTurn' }
@@ -29,6 +32,8 @@ export function chooseAiAction(game: GameState, seatId: string): Action {
 
   const extra = findAnyMelds(seat.hand)
   if (extra.length > 0) return { type: 'meld', groups: extra }
+
+  if (conf >= 0.5 && greed >= 0.65 && seat.hand.length >= 10) return { type: 'draw' }
 
   return { type: 'draw' }
 }

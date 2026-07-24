@@ -9,6 +9,18 @@ import {
 } from '../engine/rummikub'
 import { chooseAiAction } from '../ai/rule-ai'
 import {
+  applySignalPatch,
+  bumpAllAiPersonasOnFinish,
+  bumpGamesPlayed,
+  getRulesBrief,
+  observeRummikubHuman,
+  recordPersonaPlay,
+  resolveAiAction,
+  resolveAiCoachStyle,
+  type AiActionRequest,
+} from '../ai/coach'
+import { updateStyleProfile } from '../persist/coach-store'
+import {
   candidateLinesForPersona,
   lineForPersona,
   resolveSeats,
@@ -18,6 +30,7 @@ import {
   type SeatDraft,
 } from './personas'
 import type { SavedGame, SaveStore } from '../persist/save-store'
+import { rummikubEventsToPlayLog, type PlayLogEntry } from './play-log'
 
 export type BanterLine = { seatId: string; name: string; text: string; at: string }
 
@@ -33,10 +46,30 @@ export type TableSession = {
   seats: ResolvedSeat[]
   humanSeatId: string
   banter: BanterLine[]
+  playLog: PlayLogEntry[]
   pendingBanter?: PendingBanter
 }
 
 export type PlayResult = { session: TableSession; error?: string }
+
+let logSeq = 0
+function logLine(
+  seats: ResolvedSeat[],
+  seatId: string | null,
+  kind: string,
+  text: string,
+): PlayLogEntry {
+  logSeq += 1
+  const name = seatId ? seats.find((s) => s.id === seatId)?.displayName ?? seatId : '系统'
+  return {
+    id: `rlog-${Date.now()}-${logSeq}`,
+    at: new Date().toISOString(),
+    seatId,
+    name,
+    kind,
+    text,
+  }
+}
 
 export function startSession(opts: {
   seatDrafts: SeatDraft[]
@@ -50,29 +83,57 @@ export function startSession(opts: {
     s.id = seats[i].id
   })
   const human = seats.find((s) => s.kind === 'human') ?? seats[0]
-  return { game, seats, humanSeatId: human.id, banter: [] }
+  const brief = getRulesBrief('rummikub')
+  return {
+    game,
+    seats,
+    humanSeatId: human.id,
+    banter: [],
+    playLog: [
+      logLine(seats, null, 'start', '拉密开局——把手牌组成合法组，先下完为胜。'),
+      logLine(seats, null, 'rules', `已交代规则：${brief.slice(0, 80)}…`),
+    ],
+  }
 }
 
 export function viewForHuman(session: TableSession): PublicState {
   return getState(session.game, session.humanSeatId)
 }
 
-export function playHuman(session: TableSession, action: Action): PlayResult {
+export async function playHuman(
+  session: TableSession,
+  action: Action,
+  opts?: { onChooseAiAction?: AiActionRequest<Action>['onChooseAiAction'] },
+): Promise<PlayResult> {
   if (session.pendingBanter) return { session, error: '先让角色选完要不要说话' }
   const result = applyAction(session.game, session.humanSeatId, action)
   if (!result.ok) return { session, error: result.error }
+  const patch = observeRummikubHuman(action)
+  if (patch) {
+    updateStyleProfile('rummikub', (p) => applySignalPatch(p, patch))
+  }
+  const wasPlaying = session.game.status === 'playing'
   let next: TableSession = {
     ...session,
     game: result.game,
     banter: [...session.banter, ...autoBanterFromEvents(session, result.events)],
+    playLog: [...session.playLog, ...rummikubEventsToPlayLog(session.seats, result.events)],
     pendingBanter: undefined,
   }
-  next = advanceAi(next)
+  next = await advanceAi(next, 12, opts)
+  if (wasPlaying && next.game.status === 'finished') {
+    updateStyleProfile('rummikub', bumpGamesPlayed)
+    bumpAllAiPersonasOnFinish(next.seats, 'rummikub')
+  }
   return { session: next }
 }
 
 /** Continue after the host picks a line (or null = silent). */
-export function resolvePendingBanter(session: TableSession, text: string | null): TableSession {
+export async function resolvePendingBanter(
+  session: TableSession,
+  text: string | null,
+  opts?: { onChooseAiAction?: AiActionRequest<Action>['onChooseAiAction'] },
+): Promise<TableSession> {
   const pending = session.pendingBanter
   if (!pending) return session
   let next: TableSession = { ...session, pendingBanter: undefined }
@@ -85,14 +146,22 @@ export function resolvePendingBanter(session: TableSession, text: string | null)
       ],
     }
   }
-  return advanceAi(next)
+  return advanceAi(next, 12, opts)
 }
 
-export function runAiUntilHumanOrEnd(session: TableSession, maxSteps = 12): TableSession {
-  return advanceAi({ ...session, pendingBanter: undefined }, maxSteps)
+export async function runAiUntilHumanOrEnd(
+  session: TableSession,
+  maxSteps = 12,
+  opts?: { onChooseAiAction?: AiActionRequest<Action>['onChooseAiAction'] },
+): Promise<TableSession> {
+  return advanceAi({ ...session, pendingBanter: undefined }, maxSteps, opts)
 }
 
-function advanceAi(session: TableSession, maxSteps = 12): TableSession {
+async function advanceAi(
+  session: TableSession,
+  maxSteps = 12,
+  opts?: { onChooseAiAction?: AiActionRequest<Action>['onChooseAiAction'] },
+): Promise<TableSession> {
   let cur = session
   for (let i = 0; i < maxSteps; i++) {
     if (cur.pendingBanter) break
@@ -100,15 +169,35 @@ function advanceAi(session: TableSession, maxSteps = 12): TableSession {
     const seat = cur.seats[cur.game.currentSeatIndex]
     if (seat.kind === 'human') break
 
-    const action = chooseAiAction(cur.game, seat.id)
+    const { style, styleSummary } = resolveAiCoachStyle('rummikub', {
+      id: seat.persona.id,
+      name: seat.displayName,
+      tone: seat.persona.tone,
+      prompt: seat.persona.prompt,
+    })
+    const action = await resolveAiAction({
+      gameId: 'rummikub',
+      rulesBrief: getRulesBrief('rummikub'),
+      styleSummary,
+      persona: { id: seat.persona.id, name: seat.displayName, prompt: seat.persona.prompt },
+      seatId: seat.id,
+      heuristic: () => chooseAiAction(cur.game, seat.id, style),
+      onChooseAiAction: opts?.onChooseAiAction,
+      isLegal: (a) => applyAction(cur.game, seat.id, a).ok,
+    })
     let result = applyAction(cur.game, seat.id, action)
+    let appliedAction: Action = action
     if (!result.ok) {
-      result = applyAction(cur.game, seat.id, cur.game.turnHadMeld ? { type: 'endTurn' } : { type: 'draw' })
+      appliedAction = cur.game.turnHadMeld ? { type: 'endTurn' } : { type: 'draw' }
+      result = applyAction(cur.game, seat.id, appliedAction)
       if (!result.ok) break
     }
+    recordPersonaPlay(seat.persona.id, 'rummikub', observeRummikubHuman(appliedAction))
 
     const speakEvents = result.events.filter((e) => e.type === 'drew' || e.type === 'played' || e.type === 'appended' || e.type === 'won')
     const mode = seat.persona.banterMode ?? 'auto'
+
+    const playLog = [...cur.playLog, ...rummikubEventsToPlayLog(cur.seats, result.events)]
 
     if (mode === 'choose' && speakEvents.length > 0) {
       const ev = speakEvents[0]
@@ -118,6 +207,7 @@ function advanceAi(session: TableSession, maxSteps = 12): TableSession {
         ...cur,
         game: result.game,
         banter: [...cur.banter, ...autoBanterFromEvents(cur, result.events.filter((e) => e.seatId !== seat.id))],
+        playLog,
         pendingBanter: {
           seatId: seat.id,
           displayName: seat.displayName,
@@ -132,6 +222,7 @@ function advanceAi(session: TableSession, maxSteps = 12): TableSession {
       ...cur,
       game: result.game,
       banter: [...cur.banter, ...autoBanterFromEvents(cur, result.events)],
+      playLog,
       pendingBanter: undefined,
     }
   }
@@ -198,5 +289,6 @@ export function fromSavedGame(saved: SavedGame): TableSession {
     seats: saved.seats,
     humanSeatId: saved.humanSeatId,
     banter: [],
+    playLog: [],
   }
 }

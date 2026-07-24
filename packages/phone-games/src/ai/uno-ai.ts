@@ -1,25 +1,40 @@
 import {
-  applyUnoAction,
   listUnoLegalPlays,
   type UnoAction,
   type UnoColor,
   type UnoGame,
 } from '../engine/uno'
+import { styleConfidence, type StyleProfile } from './coach/style'
 
-export function chooseUnoAiAction(game: UnoGame, seatId: string): UnoAction {
+export function chooseUnoAiAction(game: UnoGame, seatId: string, style?: StyleProfile): UnoAction {
+  const conf = style ? styleConfidence(style.gamesPlayed) : 1
+  const greed = style?.signals.handGreed ?? 0.5
+
   if (game.awaitingColorChoice && game.seats[game.currentSeatIndex]?.id === seatId) {
     return { type: 'chooseColor', color: pickColor(game, seatId) }
   }
   const plays = listUnoLegalPlays(game, seatId)
   if (plays.length === 0) return { type: 'draw' }
 
-  // Prefer non-wild, then action, then wild
   const scored = [...plays].sort((a, b) => score(b) - score(a))
-  const card = scored[0]
-  if (card.kind === 'wild') {
-    return { type: 'play', cardId: card.id, chosenColor: pickColor(game, seatId) }
+  const top = scored[0]
+  const alt = scored[1]
+  if (
+    top.kind === 'wild' &&
+    alt &&
+    conf >= 0.5 &&
+    greed >= 0.65 &&
+    Math.random() < conf * 0.25
+  ) {
+    if (alt.kind === 'wild') {
+      return { type: 'play', cardId: alt.id, chosenColor: pickColor(game, seatId) }
+    }
+    return { type: 'play', cardId: alt.id }
   }
-  return { type: 'play', cardId: card.id }
+  if (top.kind === 'wild') {
+    return { type: 'play', cardId: top.id, chosenColor: pickColor(game, seatId) }
+  }
+  return { type: 'play', cardId: top.id }
 }
 
 function score(card: { kind: string; value: string | number }): number {

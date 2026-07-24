@@ -1,11 +1,15 @@
 import { useEffect, useMemo, useState, type CSSProperties } from 'react'
+import { getRuleSteps, type AiActionRequest } from '../ai/coach'
 import type { BanterMode, Persona, SeatDraft } from '../session/personas'
 import { DEFAULT_PERSONAS } from '../session/personas'
 import { startUnoSession, type UnoSession } from '../session/uno-session'
+import type { UnoAction } from '../engine/uno'
 import { UnoTable } from './UnoTable'
 import { theme } from './theme'
-import { settleMatchPoints } from '../persist/points'
+import { settleMatchPoints, type SettleResult } from '../persist/points'
+import { settleSeatsFromUno } from '../persist/settle-seats'
 import { RulesIntro } from './RulesIntro'
+import { CoachRulesGate } from './CoachRulesGate'
 import { hasFinishedUnoRules, markUnoRulesDone, UNO_RULE_STEPS } from './gameRules'
 
 const BANTER_OPTS: { id: BanterMode; label: string }[] = [
@@ -19,14 +23,17 @@ export function UnoApp(props: {
   humanSeat?: { displayName?: string; personaId?: string }
   defaultSeatCount?: number
   onBack: () => void
+  onSettled?: (result: SettleResult) => void
+  onChooseAiAction?: AiActionRequest<UnoAction>['onChooseAiAction']
 }) {
-  const { personas, humanSeat, defaultSeatCount = 2, onBack } = props
+  const { personas, humanSeat, defaultSeatCount = 2, onBack, onSettled, onChooseAiAction } = props
   const catalog = useMemo(() => mergePersonas(personas), [personas])
   const [seatCount, setSeatCount] = useState(defaultSeatCount)
   const [aiPicks, setAiPicks] = useState<string[]>(() => Array(Math.max(0, defaultSeatCount - 1)).fill(''))
   const [banterModes, setBanterModes] = useState<Record<string, BanterMode>>({})
   const [promptEdits, setPromptEdits] = useState<Record<string, string>>({})
   const [session, setSession] = useState<UnoSession | null>(null)
+  const [rulesReady, setRulesReady] = useState(false)
   /** none | first-time before deal | reopen from lobby */
   const [rulesView, setRulesView] = useState<'none' | 'gate' | 'browse'>('none')
 
@@ -61,10 +68,7 @@ export function UnoApp(props: {
   }
 
   function requestStart() {
-    if (!hasFinishedUnoRules()) {
-      setRulesView('gate')
-      return
-    }
+    if (!rulesReady) return
     start()
   }
 
@@ -72,18 +76,22 @@ export function UnoApp(props: {
     return (
       <UnoTable
         session={session}
+        onChooseAiAction={onChooseAiAction}
         onChange={(next) => {
           setSession(next)
           if (next.game.status === 'finished') {
-            settleMatchPoints({
+            const result = settleMatchPoints({
               gameId: next.game.id,
               gameLabel: 'UNO',
-              winnerSeatId: next.game.winnerSeatId,
-              humanSeatId: next.humanSeatId,
+              seats: settleSeatsFromUno(next),
             })
+            if (result) onSettled?.(result)
           }
         }}
-        onExit={() => setSession(null)}
+        onExit={() => {
+          setSession(null)
+          setRulesReady(false)
+        }}
       />
     )
   }
@@ -206,9 +214,17 @@ export function UnoApp(props: {
         })}
       </section>
 
-      <button type="button" style={primary} onClick={requestStart}>
-        开始 UNO
-      </button>
+      {!rulesReady ? (
+        <CoachRulesGate
+          gameLabel="UNO"
+          steps={getRuleSteps('uno')}
+          onConfirm={() => setRulesReady(true)}
+        />
+      ) : (
+        <button type="button" style={primary} onClick={requestStart}>
+          开始 UNO
+        </button>
+      )}
       <button type="button" style={secondary} onClick={() => setRulesView('browse')}>
         规则说明
       </button>

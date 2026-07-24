@@ -16,8 +16,26 @@ import { hasFinishedTutorial } from './TutorialWizard'
 import { theme, ensureGameFonts } from './theme'
 import { GameHub, type GameId } from './GameHub'
 import { UnoApp } from './UnoApp'
+import { JokerApp } from './JokerApp'
+import { KittenApp } from './KittenApp'
+import { SplendorApp } from './SplendorApp'
+import { MonopolyApp } from './MonopolyApp'
+import { Flip7App } from './Flip7App'
+import { HotelApp } from './HotelApp'
+import { RadishApp } from './RadishApp'
+import { CarcassonneApp } from './CarcassonneApp'
+import { MachiApp } from './MachiApp'
+import { WondersDuelApp } from './WondersDuelApp'
+import { BurgundyApp } from './BurgundyApp'
+import { DetroitApp } from './DetroitApp'
 import { PersonaPanel } from './PersonaPanel'
-import { getPoints, settleMatchPoints } from '../persist/points'
+import { GameLibraryPanel } from './GameLibraryPanel'
+import { getPoints, settleMatchPoints, type SettleResult } from '../persist/points'
+import { settleSeatsFromRummikub } from '../persist/settle-seats'
+import { MatchSettlePanel } from './MatchSettlePanel'
+import { BegPointsBar } from './BegPointsBar'
+import { CoachRulesGate } from './CoachRulesGate'
+import { getRuleSteps, type AiActionRequest } from '../ai/coach'
 
 const fallbackLocalStore = createLocalSaveStore()
 
@@ -28,6 +46,8 @@ export type GameShelfProps = {
   personas?: Persona[]
   humanSeat?: { displayName?: string; personaId?: string }
   defaultSeatCount?: number
+  /** Prefill AI seat persona ids (empty string / omit = random at deal). */
+  defaultAiPersonaIds?: string[]
   saveStore?: SaveStore
   slotId?: string
   onBanter?: (seatId: string, text: string, persona?: Persona) => void
@@ -36,6 +56,9 @@ export type GameShelfProps = {
     persona: Persona
     candidates: string[]
   }) => Promise<string | null>
+  onChooseAiAction?: <TAction = unknown>(
+    req: AiActionRequest<TAction>,
+  ) => Promise<TAction | null>
   onLocalPersonasChange?: (personas: Persona[]) => void
 }
 
@@ -52,10 +75,12 @@ export function GameShelf(props: GameShelfProps) {
     personas = [],
     humanSeat,
     defaultSeatCount = 2,
+    defaultAiPersonaIds = [],
     saveStore: saveStoreProp,
     slotId = 'rummikub:default',
     onBanter,
     onChooseBanter,
+    onChooseAiAction,
     onLocalPersonasChange,
   } = props
 
@@ -65,7 +90,10 @@ export function GameShelf(props: GameShelfProps) {
   const catalog = useMemo(() => mergePersonas(hostAndLocal), [hostAndLocal])
 
   const [seatCount, setSeatCount] = useState(defaultSeatCount)
-  const [aiPicks, setAiPicks] = useState<string[]>(() => Array(Math.max(0, defaultSeatCount - 1)).fill(''))
+  const [aiPicks, setAiPicks] = useState<string[]>(() => {
+    const need = Math.max(0, defaultSeatCount - 1)
+    return Array.from({ length: need }, (_, i) => defaultAiPersonaIds[i] ?? '')
+  })
   const [banterModes, setBanterModes] = useState<Record<string, BanterMode>>({})
   const [promptEdits, setPromptEdits] = useState<Record<string, string>>({})
   const [phase, setPhase] = useState<Phase>('lobby')
@@ -74,8 +102,11 @@ export function GameShelf(props: GameShelfProps) {
   const [busy, setBusy] = useState(false)
   const [tableTutorial, setTableTutorial] = useState(false)
   const [activeGame, setActiveGame] = useState<GameId | null>(null)
-  const [hubScreen, setHubScreen] = useState<'games' | 'personas'>('games')
+  const [hubScreen, setHubScreen] = useState<'games' | 'personas' | 'library'>('games')
   const [pointsTotal, setPointsTotal] = useState(() => getPoints().total)
+  const [settleResult, setSettleResult] = useState<SettleResult | null>(null)
+  const [begHint, setBegHint] = useState<string | null>(null)
+  const [rulesReady, setRulesReady] = useState(false)
 
   function refreshPoints() {
     setPointsTotal(getPoints().total)
@@ -132,9 +163,11 @@ export function GameShelf(props: GameShelfProps) {
       const { resolvePendingBanter } = await import('../session/table-session')
       setSession((cur) => {
         if (!cur?.pendingBanter) return cur
-        const next = resolvePendingBanter(cur, text)
-        void persistSession(saveStore, next, slotId).catch(() => undefined)
-        return next
+        void resolvePendingBanter(cur, text, { onChooseAiAction }).then((next) => {
+          setSession(next)
+          void persistSession(saveStore, next, slotId).catch(() => undefined)
+        })
+        return cur
       })
     })
     return () => {
@@ -144,6 +177,7 @@ export function GameShelf(props: GameShelfProps) {
     session?.pendingBanter &&
       `${session.pendingBanter.seatId}:${session.pendingBanter.event.type}:${session.banter.length}`,
     onChooseBanter,
+    onChooseAiAction,
   ])
 
   function buildDrafts(): SeatDraft[] {
@@ -189,10 +223,12 @@ export function GameShelf(props: GameShelfProps) {
   }
 
   function requestStart() {
+    if (!rulesReady) return
     void beginDeal()
   }
 
   function requestTutorial() {
+    if (!rulesReady) return
     void beginDeal({ withTutorial: true })
   }
 
@@ -203,7 +239,8 @@ export function GameShelf(props: GameShelfProps) {
       const saved = await saveStore.load(slotId)
       if (!saved) return
       setTableTutorial(false)
-      setSession(runAiUntilHumanOrEnd(fromSavedGame(saved)))
+      const next = await runAiUntilHumanOrEnd(fromSavedGame(saved), 12, { onChooseAiAction })
+      setSession(next)
       setPhase('playing')
     } finally {
       setBusy(false)
@@ -214,12 +251,12 @@ export function GameShelf(props: GameShelfProps) {
     setSession(next)
     await persistSession(saveStore, next, slotId).catch(() => undefined)
     if (next.game.status === 'finished') {
-      settleMatchPoints({
+      const result = settleMatchPoints({
         gameId: next.game.id,
         gameLabel: '拉密',
-        winnerSeatId: next.game.winnerSeatId,
-        humanSeatId: next.humanSeatId,
+        seats: settleSeatsFromRummikub(next),
       })
+      if (result) setSettleResult(result)
       refreshPoints()
     }
   }
@@ -235,15 +272,31 @@ export function GameShelf(props: GameShelfProps) {
             onRemoveLocal={(id) => setLocals(localPersonas.filter((x) => x.id !== id))}
             onClose={() => setHubScreen('games')}
           />
+        ) : hubScreen === 'library' ? (
+          <GameLibraryPanel onClose={() => setHubScreen('games')} />
         ) : (
-          <GameHub
-            hostPersonaCount={personas.length}
-            localPersonaCount={localPersonas.length}
-            hostNames={personas.map((p) => p.name)}
-            onManagePersonas={() => setHubScreen('personas')}
-            onSelect={setActiveGame}
-            points={pointsTotal}
-          />
+          <>
+            <GameHub
+              hostPersonaCount={personas.length}
+              localPersonaCount={localPersonas.length}
+              hostNames={personas.map((p) => p.name)}
+              onManagePersonas={() => setHubScreen('personas')}
+              onOpenLibrary={() => setHubScreen('library')}
+              onSelect={setActiveGame}
+              points={pointsTotal}
+            />
+            <BegPointsBar
+              humanTotal={pointsTotal}
+              personas={catalog}
+              onDone={(nextTotal, message) => {
+                setPointsTotal(nextTotal)
+                setBegHint(message)
+              }}
+            />
+            {begHint && (
+              <div style={{ marginTop: 8, fontSize: 12, color: 'rgba(244,239,230,0.8)' }}>{begHint}</div>
+            )}
+          </>
         )}
       </Shell>
     )
@@ -252,12 +305,231 @@ export function GameShelf(props: GameShelfProps) {
   if (activeGame === 'uno') {
     return (
       <Shell>
-        <UnoApp
+        <div style={{ position: 'relative', height: '100%', minHeight: 0 }}>
+          <UnoApp
+            personas={hostAndLocal}
+            humanSeat={humanSeat}
+            defaultSeatCount={defaultSeatCount}
+            onChooseAiAction={onChooseAiAction}
+            onSettled={(result) => {
+              setSettleResult(result)
+              refreshPoints()
+            }}
+            onBack={() => {
+              setSettleResult(null)
+              refreshPoints()
+              setActiveGame(null)
+            }}
+          />
+          {settleResult && (
+            <MatchSettlePanel result={settleResult} onClose={() => setSettleResult(null)} />
+          )}
+        </div>
+      </Shell>
+    )
+  }
+
+  if (activeGame === 'joker') {
+    return (
+      <Shell>
+        <JokerApp
+          onSettled={() => refreshPoints()}
+          onBack={() => {
+            refreshPoints()
+            setActiveGame(null)
+          }}
+        />
+      </Shell>
+    )
+  }
+
+  if (activeGame === 'kitten') {
+    return (
+      <Shell>
+        <KittenApp
           personas={hostAndLocal}
           humanSeat={humanSeat}
           defaultSeatCount={defaultSeatCount}
+          onChooseAiAction={onChooseAiAction}
+          onSettled={() => refreshPoints()}
           onBack={() => {
             refreshPoints()
+            setActiveGame(null)
+          }}
+        />
+      </Shell>
+    )
+  }
+
+  if (activeGame === 'splendor') {
+    return (
+      <Shell>
+        <SplendorApp
+          personas={hostAndLocal}
+          humanSeat={humanSeat}
+          defaultSeatCount={defaultSeatCount}
+          onChooseAiAction={onChooseAiAction}
+          onSettled={() => refreshPoints()}
+          onBack={() => {
+            refreshPoints()
+            setActiveGame(null)
+          }}
+        />
+      </Shell>
+    )
+  }
+
+  if (activeGame === 'monopoly' || activeGame === 'monopolySpicy') {
+    return (
+      <Shell>
+        <MonopolyApp
+          personas={hostAndLocal}
+          humanSeat={humanSeat}
+          forcedMode={activeGame === 'monopolySpicy' ? 'spicy' : 'normal'}
+          onChooseAiAction={onChooseAiAction}
+          onSettled={() => refreshPoints()}
+          onBack={() => {
+            refreshPoints()
+            setActiveGame(null)
+          }}
+        />
+      </Shell>
+    )
+  }
+
+  if (activeGame === 'flip7') {
+    return (
+      <Shell>
+        <Flip7App
+          personas={hostAndLocal}
+          humanSeat={humanSeat}
+          defaultSeatCount={defaultSeatCount}
+          onChooseAiAction={onChooseAiAction}
+          onSettled={() => refreshPoints()}
+          onBack={() => {
+            refreshPoints()
+            setActiveGame(null)
+          }}
+        />
+      </Shell>
+    )
+  }
+
+  if (activeGame === 'hotel') {
+    return (
+      <Shell>
+        <HotelApp
+          personas={hostAndLocal}
+          humanSeat={humanSeat}
+          defaultSeatCount={defaultSeatCount}
+          onChooseAiAction={onChooseAiAction}
+          onSettled={() => refreshPoints()}
+          onBack={() => {
+            refreshPoints()
+            setActiveGame(null)
+          }}
+        />
+      </Shell>
+    )
+  }
+
+  if (activeGame === 'radish') {
+    return (
+      <Shell>
+        <RadishApp
+          personas={hostAndLocal}
+          humanSeat={humanSeat}
+          defaultSeatCount={defaultSeatCount}
+          onChooseAiAction={onChooseAiAction}
+          onSettled={() => refreshPoints()}
+          onBack={() => {
+            refreshPoints()
+            setActiveGame(null)
+          }}
+        />
+      </Shell>
+    )
+  }
+
+  if (activeGame === 'carcassonne') {
+    return (
+      <Shell>
+        <CarcassonneApp
+          personas={hostAndLocal}
+          humanSeat={humanSeat}
+          defaultSeatCount={defaultSeatCount}
+          onChooseAiAction={onChooseAiAction}
+          onSettled={() => refreshPoints()}
+          onBack={() => {
+            refreshPoints()
+            setActiveGame(null)
+          }}
+        />
+      </Shell>
+    )
+  }
+
+  if (activeGame === 'machi') {
+    return (
+      <Shell>
+        <MachiApp
+          personas={hostAndLocal}
+          humanSeat={humanSeat}
+          defaultSeatCount={defaultSeatCount}
+          onChooseAiAction={onChooseAiAction}
+          onSettled={() => refreshPoints()}
+          onBack={() => {
+            refreshPoints()
+            setActiveGame(null)
+          }}
+        />
+      </Shell>
+    )
+  }
+
+  if (activeGame === 'wondersDuel') {
+    return (
+      <Shell>
+        <WondersDuelApp
+          personas={hostAndLocal}
+          humanSeat={humanSeat}
+          onChooseAiAction={onChooseAiAction}
+          onSettled={() => refreshPoints()}
+          onBack={() => {
+            refreshPoints()
+            setActiveGame(null)
+          }}
+        />
+      </Shell>
+    )
+  }
+
+  if (activeGame === 'burgundy') {
+    return (
+      <Shell>
+        <BurgundyApp
+          personas={hostAndLocal}
+          humanSeat={humanSeat}
+          defaultSeatCount={defaultSeatCount}
+          onChooseAiAction={onChooseAiAction}
+          onSettled={() => refreshPoints()}
+          onBack={() => {
+            refreshPoints()
+            setActiveGame(null)
+          }}
+        />
+      </Shell>
+    )
+  }
+
+  if (activeGame === 'detroit') {
+    return (
+      <Shell>
+        <DetroitApp
+          personas={hostAndLocal}
+          humanSeat={humanSeat}
+          onChooseAiAction={onChooseAiAction}
+          onBack={() => {
             setActiveGame(null)
           }}
         />
@@ -276,22 +548,30 @@ export function GameShelf(props: GameShelfProps) {
   if (phase === 'playing' && session) {
     return (
       <Shell>
-        <RummikubTable
-          session={session}
-          onChange={(n) => void onChange(n)}
-          showBanterPicker={!onChooseBanter}
-          tutorial={tableTutorial}
-          onTutorialFinished={() => {
-            setTableTutorial(false)
-            refreshPoints()
-          }}
-          onExit={() => {
-            setSession(null)
-            setTableTutorial(false)
-            refreshPoints()
-            setPhase('lobby')
-          }}
-        />
+        <div style={{ position: 'relative', height: '100%', minHeight: 0 }}>
+          <RummikubTable
+            session={session}
+            onChange={(n) => void onChange(n)}
+            onChooseAiAction={onChooseAiAction}
+            showBanterPicker={!onChooseBanter}
+            tutorial={tableTutorial}
+            onTutorialFinished={() => {
+              setTableTutorial(false)
+              refreshPoints()
+            }}
+            onExit={() => {
+              setSession(null)
+              setTableTutorial(false)
+              setSettleResult(null)
+              setRulesReady(false)
+              refreshPoints()
+              setPhase('lobby')
+            }}
+          />
+          {settleResult && (
+            <MatchSettlePanel result={settleResult} onClose={() => setSettleResult(null)} />
+          )}
+        </div>
       </Shell>
     )
   }
@@ -316,6 +596,7 @@ export function GameShelf(props: GameShelfProps) {
         onClick={() => {
           setSession(null)
           setPhase('lobby')
+          setRulesReady(false)
           setActiveGame(null)
         }}
       >
@@ -445,27 +726,35 @@ export function GameShelf(props: GameShelfProps) {
         </div>
       </section>
 
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 18 }}>
-        <button type="button" style={btnPrimary} disabled={busy} onClick={requestStart}>
-          {busy ? '准备中…' : '洗牌开局'}
-        </button>
-        <div style={{ display: 'flex', gap: 8 }}>
-          <button type="button" style={btnSecondary} onClick={requestTutorial}>
-            牌桌教学
+      {!rulesReady ? (
+        <CoachRulesGate
+          gameLabel="拉密"
+          steps={getRuleSteps('rummikub')}
+          onConfirm={() => setRulesReady(true)}
+        />
+      ) : (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 18 }}>
+          <button type="button" style={btnPrimary} disabled={busy} onClick={requestStart}>
+            {busy ? '准备中…' : '洗牌开局'}
           </button>
-          <button
-            type="button"
-            style={{ ...btnSecondary, opacity: canContinue ? 1 : 0.45 }}
-            onClick={() => void continueSave()}
-            disabled={busy || !canContinue}
-          >
-            继续上局
-          </button>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <button type="button" style={btnSecondary} onClick={requestTutorial}>
+              牌桌教学
+            </button>
+            <button
+              type="button"
+              style={{ ...btnSecondary, opacity: canContinue ? 1 : 0.45 }}
+              onClick={() => void continueSave()}
+              disabled={busy || !canContinue}
+            >
+              继续上局
+            </button>
+          </div>
+          <p style={{ margin: 0, fontSize: 11, color: theme.inkMuted, lineHeight: 1.4 }}>
+            首次开局会带牌桌教学（含合法组图例），随时可跳过。
+          </p>
         </div>
-        <p style={{ margin: 0, fontSize: 11, color: theme.inkMuted, lineHeight: 1.4 }}>
-          首次开局会带牌桌教学（含合法组图例），随时可跳过。
-        </p>
-      </div>
+      )}
 
       <p style={{ margin: '14px 0 0', fontSize: 11, color: theme.inkMuted, lineHeight: 1.45 }}>
         {personas.length > 0
@@ -557,6 +846,7 @@ const shell: CSSProperties = {
   boxSizing: 'border-box',
   fontFamily: theme.fontBody,
   color: theme.ink,
+  position: 'relative',
   background: theme.felt,
   backgroundImage: `
     radial-gradient(ellipse at 20% 0%, rgba(255,255,255,0.08), transparent 45%),

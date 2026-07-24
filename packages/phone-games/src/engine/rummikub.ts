@@ -36,8 +36,8 @@ export type ApplyResult =
 
 export type GameEvent =
   | { type: 'drew'; seatId: string }
-  | { type: 'played'; seatId: string; groupCount: number }
-  | { type: 'appended'; seatId: string; groupIndex: number }
+  | { type: 'played'; seatId: string; groupCount: number; groups: Group[] }
+  | { type: 'appended'; seatId: string; groupIndex: number; tiles: Tile[] }
   | { type: 'turnEnded'; seatId: string }
   | { type: 'won'; seatId: string }
   | { type: 'failed_meld'; seatId: string; reason: string }
@@ -285,7 +285,7 @@ export function applyAction(game: GameState, seatId: string, action: Action): Ap
     seat.hasInitialMeld = true
     next.table.push(...built)
     next.turnHadMeld = true
-    events.push({ type: 'played', seatId, groupCount: built.length })
+    events.push({ type: 'played', seatId, groupCount: built.length, groups: built.map((g) => [...g]) })
     if (seat.hand.length === 0) {
       next.status = 'finished'
       next.winnerSeatId = seatId
@@ -305,7 +305,7 @@ export function applyAction(game: GameState, seatId: string, action: Action): Ap
     seat.hand = taken.rest
     next.table[action.groupIndex] = merged
     next.turnHadMeld = true
-    events.push({ type: 'appended', seatId, groupIndex: action.groupIndex })
+    events.push({ type: 'appended', seatId, groupIndex: action.groupIndex, tiles: [...taken.tiles] })
     if (seat.hand.length === 0) {
       next.status = 'finished'
       next.winnerSeatId = seatId
