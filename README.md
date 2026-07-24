@@ -1,6 +1,8 @@
-# phone-games
+# AI Board Role-Playing Games (`phone-games`)
 
-可嵌入宿主 App 的卡牌小游戏包（拉密 / UNO）。
+可嵌入宿主 App 的卡牌小游戏包（拉密 / UNO）。通用开源包：内置 NPC + 宿主注入人设，不绑定任何特定产品角色。
+
+仓库：https://github.com/1Astar/AI-board-role-playing-games
 
 ## 游戏
 
@@ -29,11 +31,12 @@
 - 完成牌桌教学：一次性 +3
 - 结算建议（已实现）：**胜 +3 / 负 +1（参与分）**
 
+## 开发
+
 ```bash
-cd 产品/c小游戏
 npm install
 npm test
 npm run dev
 ```
 
-Demo：http://localhost:5179
+Demo 默认：http://localhost:5179
